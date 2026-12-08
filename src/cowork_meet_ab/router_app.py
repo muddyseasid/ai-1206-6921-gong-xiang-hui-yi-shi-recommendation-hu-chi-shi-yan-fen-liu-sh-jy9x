@@ -9,15 +9,21 @@ from cowork_meet_ab.cowork_ab_ledger.contracts import LedgerEntry, LedgerEventKi
 from cowork_meet_ab.cowork_ab_ledger.service import CoworkAbLedgerService
 from cowork_meet_ab.meet_exp_registry.contracts import RevisionPublishRequest
 from cowork_meet_ab.meet_exp_registry.service import MeetExpRegistryService
-from cowork_meet_ab.noshow_breaker_gate.contracts import GuardrailSignal, GuardrailThresholds
+from cowork_meet_ab.noshow_breaker_gate.contracts import BreakerState, GuardrailSignal, GuardrailThresholds
 from cowork_meet_ab.noshow_breaker_gate.service import NoshowBreakerGateService
+from cowork_meet_ab.recovery_ramp_gate.contracts import (
+    ProbeBatch,
+    RecoveryMode,
+    RecoveryRampConfig,
+)
+from cowork_meet_ab.recovery_ramp_gate.service import RecoveryRampGateService
 from cowork_meet_ab.room_guard_eval.contracts import GuardEvalInput, GuardPolicyConfig
 from cowork_meet_ab.room_guard_eval.service import RoomGuardEvalService
 from cowork_meet_ab.room_req_router.contracts import LayerHashSpec, RawRoomRequest
 from cowork_meet_ab.room_req_router.service import RoomReqRouterService
 from cowork_meet_ab.room_uplift_eval.contracts import CohortConversionInput
 from cowork_meet_ab.room_uplift_eval.service import RoomUpliftEvalService
-from cowork_meet_ab.space_mutex_matrix.contracts import ExperimentLayerRule
+from cowork_meet_ab.space_mutex_matrix.contracts import ExperimentLayerRule, PriorityTier
 from cowork_meet_ab.space_mutex_matrix.service import SpaceMutexMatrixService
 from cowork_meet_ab.srm_traffic_probe.contracts import ArmTrafficSample
 from cowork_meet_ab.srm_traffic_probe.service import SrmTrafficProbeService
@@ -47,6 +53,9 @@ class RoomRoutingOrchestrator:
             ledger_service=self.ledger,
         )
         self.guard = RoomGuardEvalService()
+        self.recovery = RecoveryRampGateService(
+            breaker_state_provider=lambda experiment_id: self.breaker.get_snapshot(experiment_id).state.value
+        )
 
         stored_rows = self.vault.load_ledger_rows()
         if stored_rows:
@@ -70,6 +79,10 @@ class RoomRoutingOrchestrator:
         elif policy is not None:
             self._sync_policy_settings(policy)
 
+        # Restore tripped breaker and half-open ramp progress after restart so
+        # a reboot never silently returns recovered traffic to a held experiment.
+        self._restore_durable_guard_state()
+
     @classmethod
     def from_config_files(
         cls,
@@ -82,19 +95,36 @@ class RoomRoutingOrchestrator:
         layers = list(layers_doc.get("layers", []))
         return cls(db_path=db_path, policy=policy, layers=layers)
 
+    def _restore_durable_guard_state(self) -> None:
+        """Rehydrate breaker snapshots and recovery ramp rows from SQLite."""
+        for row in self.vault.list_breaker_states():
+            self.breaker.restore_persisted_state(row)
+        for row in self.vault.list_recovery_runtime_rows():
+            self.recovery.load_row(row)
+
+    def persist_recovery_state(self, experiment_id: str) -> None:
+        row = self.recovery.snapshot_row(experiment_id)
+        if row is not None:
+            self.vault.save_recovery_runtime(row)
+
     def _sync_policy_settings(self, policy: dict[str, Any]) -> None:
         srm_cfg = policy.get("srm") or {}
         guard_cfg = policy.get("guardrails") or {}
         ood_cfg = policy.get("ood_guard") or {}
         uplift_cfg = policy.get("uplift") or {}
+        ramp_cfg = policy.get("recovery_ramp") or {}
 
         self.srm_probe = SrmTrafficProbeService(
             default_alpha=float(srm_cfg.get("alpha", 0.001)),
             min_total_samples=int(srm_cfg.get("min_total_samples", 50)),
             variance_eps=float(guard_cfg.get("variance_eps", 1e-12)),
         )
-        self.breaker = NoshowBreakerGateService(default_thresholds=GuardrailThresholds.from_dict(guard_cfg))
+        # Update thresholds in place: replacing the gate would discard OPEN /
+        # HALF_OPEN snapshots when an unrelated layer publish bumps config_hash.
+        guard_thresholds = GuardrailThresholds.from_dict(guard_cfg)
+        self.breaker.update_default_thresholds(guard_thresholds)
         self.registry.breaker_service = self.breaker
+        self.recovery.update_config(RecoveryRampConfig.from_dict(ramp_cfg))
         self.guard = RoomGuardEvalService(
             policy=GuardPolicyConfig.from_dict(
                 ood_cfg,
@@ -138,6 +168,7 @@ class RoomRoutingOrchestrator:
         self,
         raw_payload: dict[str, Any],
         query_time_utc: str | None = None,
+        now_epoch: float | None = None,
     ) -> dict[str, Any]:
         active = self._active_revision_or_raise()
         raw_req = RawRoomRequest.from_dict(raw_payload)
@@ -209,6 +240,77 @@ class RoomRoutingOrchestrator:
         exp_id = primary.experiment_id if primary else "exp_baseline_v1"
         primary_bucket = buckets_by_layer.get(primary.layer_id, 0) if primary else 0
 
+        # Recovery adjudication drives traffic split: OPEN holds everything on
+        # baseline; HALF_OPEN admits only the system-allocated probe quota and
+        # sends concurrent overflow to baseline; FULL restores experiment flow.
+        recovery_decision = self.recovery.decide_request(
+            exp_id,
+            layer_id=primary.layer_id if primary else "layer_baseline",
+            request_id=cleaned.request_id,
+            now=now_epoch,
+        )
+        self.persist_recovery_state(exp_id)
+
+        if not recovery_decision.allowed_to_experiment:
+            gate_entry = self._append_and_persist_ledger(
+                event_kind=LedgerEventKind.RECOVERY_TRAFFIC_GATE,
+                request_id=cleaned.request_id,
+                experiment_id=exp_id,
+                bucket_id=primary_bucket,
+                decision=recovery_decision.reason_codes[0] if recovery_decision.reason_codes else "RECOVERY_BASELINE_HOLD",
+                config_hash=active.config_hash,
+                payload={
+                    "recovery_decision": recovery_decision.to_dict(),
+                    "primary_rule_id": primary.rule_id if primary else None,
+                    "arbitration_strategy": arbitration.effective_strategy,
+                    "override_strategy": "baseline_safe_fallback",
+                },
+            )
+            return {
+                "request_id": cleaned.request_id,
+                "version_id": active.version_id,
+                "config_hash": active.config_hash,
+                "cleaned_request": cleaned.to_dict(),
+                "guard_eval": guard_result.to_dict(),
+                "isolated_to_baseline": True,
+                "isolation_reason": "recovery_gate",
+                "recovery_gated_to_baseline": True,
+                "recovery_decision": recovery_decision.to_dict(),
+                "effective_strategy": "baseline_safe_fallback",
+                "arbitration": arbitration.to_dict(),
+                "allocations": {k: v.to_dict() for k, v in allocations.items()},
+                "ledger_entry": gate_entry.to_dict(),
+            }
+
+        # A breaker rollback publishes an EMERGENCY_FREEZE rule that force-binds
+        # the tripped experiment to baseline. Once the recovery decision admits
+        # probe/full traffic, the decision (not the stale freeze layer) controls
+        # the split: re-arbitrate without that experiment's freeze rule so probe
+        # requests actually reach the recovering recommendation strategy.
+        recovery_bypass_freeze = False
+        if (
+            primary is not None
+            and primary.tier == PriorityTier.EMERGENCY_FREEZE
+            and recovery_decision.mode in (RecoveryMode.HALF_OPEN_PROBE, RecoveryMode.FULL_EXPERIMENT)
+        ):
+            filtered_rules = [
+                rule
+                for rule in rules
+                if not (rule.tier == PriorityTier.EMERGENCY_FREEZE and rule.experiment_id == exp_id)
+            ]
+            if len(filtered_rules) != len(rules):
+                arbitration = self.matrix.arbitrate(
+                    rules=filtered_rules,
+                    buckets_by_layer=buckets_by_layer,
+                    query_time_utc=eff_time,
+                    config_hash=active.config_hash,
+                    use_cache=False,
+                )
+                primary = arbitration.primary_rule
+                exp_id = primary.experiment_id if primary else exp_id
+                primary_bucket = buckets_by_layer.get(primary.layer_id, primary_bucket) if primary else primary_bucket
+                recovery_bypass_freeze = True
+
         ledger_entry = self._append_and_persist_ledger(
             event_kind=LedgerEventKind.ROUTE_ASSIGNMENT,
             request_id=cleaned.request_id,
@@ -221,6 +323,11 @@ class RoomRoutingOrchestrator:
                 "orthogonal_rule_ids": [r.rule_id for r in arbitration.active_orthogonal_rules],
                 "suppressed_rule_ids": [r.rule_id for r in arbitration.suppressed_rules],
                 "diagnostics": list(arbitration.diagnostic_codes),
+                "recovery_mode": recovery_decision.mode.value,
+                "recovery_reason_codes": list(recovery_decision.reason_codes),
+                "recovery_bypass_freeze": recovery_bypass_freeze,
+                "probe_quota": recovery_decision.probe_quota,
+                "remaining_probe_quota": recovery_decision.remaining_quota,
             },
         )
         return {
@@ -230,6 +337,9 @@ class RoomRoutingOrchestrator:
             "cleaned_request": cleaned.to_dict(),
             "guard_eval": guard_result.to_dict(),
             "isolated_to_baseline": False,
+            "recovery_gated_to_baseline": False,
+            "recovery_bypass_freeze": recovery_bypass_freeze,
+            "recovery_decision": recovery_decision.to_dict(),
             "effective_strategy": arbitration.effective_strategy,
             "arbitration": arbitration.to_dict(),
             "allocations": {k: v.to_dict() for k, v in allocations.items()},
@@ -240,6 +350,7 @@ class RoomRoutingOrchestrator:
         self,
         telemetry_payload: dict[str, Any],
         target_rollback_version: int = 1,
+        now_epoch: float | None = None,
     ) -> dict[str, Any]:
         active = self._active_revision_or_raise()
         exp_id = str(telemetry_payload["experiment_id"])
@@ -280,15 +391,68 @@ class RoomRoutingOrchestrator:
         )
 
         verdict = self.breaker.evaluate(signal, config_hash=active.config_hash)
+
+        # Recovery adjudication on top of the existing guardrail check interface:
+        # phase-scoped consecutive healthy probe batches, stale-sample exclusion
+        # and system ramp state. The outcome is authoritative for traffic split.
+        probe_batch = ProbeBatch.from_telemetry(telemetry_payload, sample_count=sample_count)
+        recovery_outcome = self.recovery.adjudicate(
+            exp_id,
+            verdict=verdict,
+            batch=probe_batch,
+            now=now_epoch,
+            layer_id=layer_id,
+        )
+
+        authoritative_state = recovery_outcome.authoritative_breaker_state
+        if authoritative_state is not None and authoritative_state != verdict.next_state.value:
+            self.breaker.force_state(
+                exp_id,
+                BreakerState(authoritative_state),
+                active.config_hash,
+                reason=",".join(recovery_outcome.reason_codes) or "RECOVERY_RAMP_RECONCILE",
+            )
+        final_breaker_state = authoritative_state or verdict.next_state.value
+
         self.vault.save_breaker_state(
             experiment_id=exp_id,
             layer_id=layer_id,
-            state=verdict.next_state.value,
+            state=final_breaker_state,
             trip_reason=",".join(verdict.reason_codes),
             noshow_rate=trt_rate,
             overtime_rate=signal.overtime_occupancy_rate,
             config_hash=active.config_hash,
         )
+        self.persist_recovery_state(exp_id)
+
+        recovery_audit_codes = set(recovery_outcome.reason_codes)
+        recovery_transitioned = recovery_outcome.mode_before != recovery_outcome.mode_after
+        recovery_notable = recovery_outcome.counted or recovery_transitioned or any(
+            code in recovery_audit_codes
+            for code in (
+                "RECOVERY_STALE_PHASE_BATCH_IGNORED",
+                "RECOVERY_LATE_OLD_SAMPLE_IGNORED",
+                "RECOVERY_DUPLICATE_BATCH_IGNORED",
+                "RECOVERY_INSUFFICIENT_PROBE_BATCH_SAMPLES",
+                "RECOVERY_UNHEALTHY_PROBE_BATCH_RESET",
+                "RECOVERY_CONSECUTIVE_HEALTHY_BATCHES_FULL",
+            )
+        )
+        recovery_voucher = None
+        if recovery_notable:
+            recovery_voucher = self._append_and_persist_ledger(
+                event_kind=LedgerEventKind.RECOVERY_BATCH_CHECK,
+                request_id=f"recovery-batch-{exp_id}-{recovery_outcome.batch_sequence}",
+                experiment_id=exp_id,
+                bucket_id=0,
+                decision=recovery_outcome.reason_codes[-1] if recovery_outcome.reason_codes else "RECOVERY_BATCH_CHECK",
+                config_hash=active.config_hash,
+                payload={
+                    "recovery_adjudication": recovery_outcome.to_dict(),
+                    "breaker_verdict_state": verdict.next_state.value,
+                    "breaker_verdict_action": verdict.action.value,
+                },
+            )
 
         rollback_revision = None
         invalidation_broadcast = None
@@ -323,6 +487,9 @@ class RoomRoutingOrchestrator:
             "welford_noshow": welford_noshow.to_dict(),
             "uplift_eval": uplift_result.to_dict() if uplift_result else None,
             "breaker_verdict": verdict.to_dict(),
+            "recovery_adjudication": recovery_outcome.to_dict(),
+            "recovery_decision": recovery_outcome.to_dict(),
+            "recovery_voucher": recovery_voucher.to_dict() if recovery_voucher else None,
             "rollback_revision": rollback_revision.to_dict() if rollback_revision else None,
             "invalidation_broadcast": invalidation_broadcast.to_dict() if invalidation_broadcast else None,
             "rollback_voucher": rollback_voucher.to_dict() if rollback_voucher else None,

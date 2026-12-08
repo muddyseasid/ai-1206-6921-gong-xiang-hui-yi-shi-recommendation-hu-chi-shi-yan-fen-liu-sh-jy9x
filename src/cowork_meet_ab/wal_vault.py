@@ -76,6 +76,26 @@ class WalVault:
                     config_hash TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS recovery_runtime (
+                    experiment_id TEXT PRIMARY KEY,
+                    layer_id TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    phase_epoch INTEGER NOT NULL DEFAULT 0,
+                    ramp_stage INTEGER NOT NULL DEFAULT 0,
+                    healthy_batches INTEGER NOT NULL DEFAULT 0,
+                    required_batches INTEGER NOT NULL DEFAULT 2,
+                    last_batch_id TEXT,
+                    last_batch_seq INTEGER NOT NULL DEFAULT 0,
+                    last_batch_event_epoch REAL,
+                    phase_started_epoch REAL NOT NULL DEFAULT 0,
+                    window_index INTEGER NOT NULL DEFAULT 0,
+                    window_start_epoch REAL NOT NULL DEFAULT 0,
+                    window_admitted INTEGER NOT NULL DEFAULT 0,
+                    total_probe_admitted INTEGER NOT NULL DEFAULT 0,
+                    total_quota_overflow INTEGER NOT NULL DEFAULT 0,
+                    total_hold_baseline INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS ab_ledger_records (
                     seq_no INTEGER PRIMARY KEY,
                     entry_id TEXT NOT NULL UNIQUE,
@@ -223,6 +243,66 @@ class WalVault:
     def list_breaker_states(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM breaker_states ORDER BY experiment_id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def save_recovery_runtime(self, row: dict[str, Any]) -> None:
+        """Upsert the recovery ramp runtime (phase epoch, batch streak, quota window)."""
+        ts = str(row.get("updated_at_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO recovery_runtime (
+                    experiment_id, layer_id, phase, phase_epoch, ramp_stage,
+                    healthy_batches, required_batches, last_batch_id, last_batch_seq,
+                    last_batch_event_epoch, phase_started_epoch, window_index,
+                    window_start_epoch, window_admitted, total_probe_admitted,
+                    total_quota_overflow, total_hold_baseline, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(experiment_id) DO UPDATE SET
+                    layer_id = excluded.layer_id,
+                    phase = excluded.phase,
+                    phase_epoch = excluded.phase_epoch,
+                    ramp_stage = excluded.ramp_stage,
+                    healthy_batches = excluded.healthy_batches,
+                    required_batches = excluded.required_batches,
+                    last_batch_id = excluded.last_batch_id,
+                    last_batch_seq = excluded.last_batch_seq,
+                    last_batch_event_epoch = excluded.last_batch_event_epoch,
+                    phase_started_epoch = excluded.phase_started_epoch,
+                    window_index = excluded.window_index,
+                    window_start_epoch = excluded.window_start_epoch,
+                    window_admitted = excluded.window_admitted,
+                    total_probe_admitted = excluded.total_probe_admitted,
+                    total_quota_overflow = excluded.total_quota_overflow,
+                    total_hold_baseline = excluded.total_hold_baseline,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    str(row["experiment_id"]),
+                    str(row.get("layer_id") or "layer_room_rank"),
+                    str(row["phase"]),
+                    int(row.get("phase_epoch", 0) or 0),
+                    int(row.get("ramp_stage", 0) or 0),
+                    int(row.get("healthy_batches", 0) or 0),
+                    int(row.get("required_batches", 2) or 2),
+                    row.get("last_batch_id"),
+                    int(row.get("last_batch_seq", 0) or 0),
+                    row.get("last_batch_event_epoch"),
+                    float(row.get("phase_started_epoch", 0.0) or 0.0),
+                    int(row.get("window_index", 0) or 0),
+                    float(row.get("window_start_epoch", 0.0) or 0.0),
+                    int(row.get("window_admitted", 0) or 0),
+                    int(row.get("total_probe_admitted", 0) or 0),
+                    int(row.get("total_quota_overflow", 0) or 0),
+                    int(row.get("total_hold_baseline", 0) or 0),
+                    ts,
+                ),
+            )
+            conn.commit()
+
+    def list_recovery_runtime_rows(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM recovery_runtime ORDER BY experiment_id ASC").fetchall()
             return [dict(r) for r in rows]
 
     def append_ledger_row(self, entry_dict: dict[str, Any]) -> None:

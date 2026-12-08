@@ -92,6 +92,22 @@ class SpaceMutexMatrixService:
             self._compiled_cache[config_hash] = compiled
         return compiled, False
 
+    def _compile_rules_uncached(
+        self,
+        rules: Iterable[ExperimentLayerRule],
+    ) -> list[tuple[ExperimentLayerRule, float, float]]:
+        """Compile and validate rules without touching the config-hash cache."""
+        compiled: list[tuple[ExperimentLayerRule, float, float]] = []
+        for rule in sorted(rules, key=_rule_sort_key):
+            start_epoch = parse_utc_epoch(rule.start_utc)
+            end_epoch = parse_utc_epoch(rule.end_utc)
+            if end_epoch <= start_epoch:
+                raise ValueError(f"invalid half-open window for rule {rule.rule_id}: {rule.start_utc} >= {rule.end_utc}")
+            if rule.bucket_end <= rule.bucket_start:
+                raise ValueError(f"invalid half-open bucket span for rule {rule.rule_id}")
+            compiled.append((rule, start_epoch, end_epoch))
+        return compiled
+
     def detect_window_overlaps(self, rules: Iterable[ExperimentLayerRule]) -> list[WindowOverlapIssue]:
         compiled = []
         for rule in rules:
@@ -142,9 +158,16 @@ class SpaceMutexMatrixService:
         buckets_by_layer: dict[str, int],
         query_time_utc: str,
         config_hash: str = "default",
+        use_cache: bool = True,
     ) -> ArbitrationDecision:
         query_epoch = parse_utc_epoch(query_time_utc)
-        compiled, cache_hit = self._compile_rules(rules, config_hash)
+        if use_cache:
+            compiled, cache_hit = self._compile_rules(rules, config_hash)
+        else:
+            # Recovery freeze-bypass re-arbitration uses a filtered rule set that
+            # must not overwrite the config-hash cache of the active revision.
+            compiled = self._compile_rules_uncached(rules)
+            cache_hit = False
         overlap_issues = tuple(self.detect_window_overlaps(r for r, _, _ in compiled))
 
         matching: list[ExperimentLayerRule] = []

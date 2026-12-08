@@ -24,13 +24,15 @@ ROUTE_MANIFEST = [
     {"method": "POST", "path": "/api/router/assign", "description": "Clean meeting request and compute bucket"},
     {"method": "POST", "path": "/api/matrix/arbitrate", "description": "Arbitrate mutex/orthogonal layers"},
     {"method": "POST", "path": "/api/srm/probe", "description": "Chi-square SRM and Welford rate check"},
-    {"method": "POST", "path": "/api/breaker/check", "description": "Evaluate no-show circuit breaker"},
+    {"method": "POST", "path": "/api/breaker/check", "description": "Evaluate no-show circuit breaker and adjudicate half-open recovery batches"},
     {"method": "POST", "path": "/api/uplift/evaluate", "description": "Calibrated uplift and Wilson intervals"},
     {"method": "POST", "path": "/api/registry/publish", "description": "Publish revision with optimistic lock"},
     {"method": "POST", "path": "/api/registry/rollback", "description": "Rollback revision and invalidate caches"},
     {"method": "POST", "path": "/api/ledger/export", "description": "Atomic os.replace ledger JSON export"},
     {"method": "POST", "path": "/api/guard/evaluate", "description": "Helmholtz free-energy OOD guard"},
     {"method": "POST", "path": "/api/pipeline/route", "description": "End-to-end request routing and ledger append"},
+    {"method": "GET", "path": "/api/recovery/status", "description": "Recovery phases, half-open batch streaks and probe quota windows"},
+    {"method": "POST", "path": "/api/recovery/decision", "description": "Per-request recovery traffic decision with atomic probe quota admission"},
 ]
 
 
@@ -91,6 +93,15 @@ class CoworkHttpHandler(BaseHTTPRequestHandler):
                 {
                     "verification": verify.to_dict(),
                     "entries": [e.to_dict() for e in self.orchestrator.ledger.entries()],
+                },
+            )
+            return
+        if path == "/api/recovery/status":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "recovery": self.orchestrator.recovery.status_dict(),
+                    "breaker_states": self.orchestrator.vault.list_breaker_states(),
                 },
             )
             return
@@ -188,10 +199,23 @@ class CoworkHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, guard_res.to_dict())
                 return
 
+            if path == "/api/recovery/decision":
+                decision = self.orchestrator.recovery.decide_request(
+                    str(body["experiment_id"]),
+                    layer_id=str(body.get("layer_id", "layer_room_rank")),
+                    request_id=str(body.get("request_id", "")),
+                    now=body.get("now_epoch"),
+                )
+                self.orchestrator.persist_recovery_state(decision.experiment_id)
+                payload = decision.to_dict()
+                self._send_json(HTTPStatus.OK, {"decision": payload, "recovery_decision": payload})
+                return
+
             if path == "/api/pipeline/route":
                 res = self.orchestrator.route_meeting_request(
                     body.get("request", body),
                     query_time_utc=body.get("query_time_utc"),
+                    now_epoch=body.get("now_epoch"),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

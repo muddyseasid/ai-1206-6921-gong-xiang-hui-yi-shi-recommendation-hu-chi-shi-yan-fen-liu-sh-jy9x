@@ -28,6 +28,32 @@ class NoshowBreakerGateService:
     def invalidation_count(self) -> int:
         return self._invalidation_count
 
+    def update_default_thresholds(self, thresholds: GuardrailThresholds) -> None:
+        """Replace the default thresholds in place while preserving live snapshots.
+
+        Policy sync after publish must not rebuild the gate instance, otherwise
+        an OPEN / HALF_OPEN recovery state would be lost on an unrelated layer
+        release.
+        """
+        self._default_thresholds = thresholds
+
+    def restore_persisted_state(self, row: dict[str, Any]) -> BreakerSnapshot:
+        """Restore a breaker snapshot from the SQLite ``breaker_states`` table after restart."""
+        try:
+            state = BreakerState(str(row["state"]))
+        except (ValueError, KeyError):
+            state = BreakerState.OPEN_ROLLED_BACK
+        reason = str(row.get("trip_reason", "") or "")
+        snapshot = BreakerSnapshot(
+            experiment_id=str(row["experiment_id"]),
+            state=state,
+            consecutive_breaches=0 if state == BreakerState.CLOSED else 1,
+            last_config_hash=str(row.get("config_hash", "") or ""),
+            last_reason_codes=(reason,) if reason else (),
+        )
+        self._snapshots[snapshot.experiment_id] = snapshot
+        return snapshot
+
     def cache_stats(self) -> dict[str, int | str]:
         return {
             "active_config_hash": self._active_config_hash,
